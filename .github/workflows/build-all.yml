@@ -1,0 +1,121 @@
+name: Build Cross-Platform Packages
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - name: Package Windows bundle & release archive
+        shell: pwsh
+        run: |
+          ./scripts/windows/package.ps1
+          Compress-Archive -Path dist/claude-watchdog-windows/* -DestinationPath dist/claude-watchdog-windows-x64.zip -Force
+          $hash = (Get-FileHash -Path dist/claude-watchdog-windows-x64.zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          [System.IO.File]::WriteAllText((Join-Path $PWD 'dist/claude-watchdog-windows-x64.zip.sha256'), "$hash  claude-watchdog-windows-x64.zip`n", [System.Text.UTF8Encoding]::new($false))
+      - uses: actions/upload-artifact@v4
+        with:
+          name: claude-watchdog-windows-x64
+          path: dist/claude-watchdog-windows/
+      - name: Attach Windows assets to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$env:GITHUB_REF_NAME" *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create "$env:GITHUB_REF_NAME" --title "Claude Watchdog $env:GITHUB_REF_NAME" --generate-notes
+            gh release view "$env:GITHUB_REF_NAME" *> $null
+            if ($LASTEXITCODE -ne 0) { throw "Failed to create or locate GitHub Release $env:GITHUB_REF_NAME" }
+          }
+          gh release upload "$env:GITHUB_REF_NAME" dist/claude-watchdog-windows-x64.zip dist/claude-watchdog-windows-x64.zip.sha256 --clobber
+          if ($LASTEXITCODE -ne 0) { throw "Failed to upload Windows release assets" }
+
+  build-macos:
+    runs-on: macos-15-intel
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+      - name: Package macOS Universal DMG & checksum
+        run: |
+          bash scripts/macos/package.sh
+          (cd dist && shasum -a 256 claude-watchdog-macos.dmg > claude-watchdog-macos.dmg.sha256)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: claude-watchdog-macos
+          path: dist/claude-watchdog-macos.dmg
+      - name: Attach macOS DMG to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" --title "Claude Watchdog $GITHUB_REF_NAME" --generate-notes || gh release view "$GITHUB_REF_NAME" >/dev/null
+          fi
+          gh release upload "$GITHUB_REF_NAME" dist/claude-watchdog-macos.dmg dist/claude-watchdog-macos.dmg.sha256 --clobber
+
+  build-linux:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux GUI dev headers & CJK fonts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libx11-dev libwayland-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libgl1-mesa-dev libegl1-mesa-dev fonts-noto-cjk
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+      - name: Package Linux tarball & checksum
+        run: |
+          bash scripts/linux/package.sh
+          (cd dist && sha256sum claude-watchdog-linux-x64.tar.gz > claude-watchdog-linux-x64.tar.gz.sha256)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: claude-watchdog-linux-x64
+          path: dist/claude-watchdog-linux-x64.tar.gz
+      - name: Attach Linux tarball to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" --title "Claude Watchdog $GITHUB_REF_NAME" --generate-notes || gh release view "$GITHUB_REF_NAME" >/dev/null
+          fi
+          gh release upload "$GITHUB_REF_NAME" dist/claude-watchdog-linux-x64.tar.gz dist/claude-watchdog-linux-x64.tar.gz.sha256 --clobber

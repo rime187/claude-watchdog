@@ -1,0 +1,6 @@
+[package]
+name = "webbrowser"
+version = "1.0.5"
+edition = "2021"
+license = "MIT"
+description = "Minimal Windows-GNU friendly webbrowser shim using explorer.exe without shlwapi.lib"

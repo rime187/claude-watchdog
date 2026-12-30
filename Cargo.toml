@@ -1,0 +1,60 @@
+[package]
+name = "claude-watchdog"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/rime187/claude-watchdog"
+homepage = "https://github.com/rime187/claude-watchdog"
+description = "Cross-platform (Windows / macOS / Linux) native Rust anti-surveillance watchdog for Claude Desktop"
+keywords = ["claude", "security", "watchdog", "asar", "privacy"]
+categories = ["command-line-utilities", "gui"]
+
+[dependencies]
+eframe = { version = "0.29", default-features = false, features = ["glow", "default_fonts"] }
+flate2 = "1.0"
+regex = "1.11"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { version = "0.29", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation",
+  "Win32_NetworkManagement_IpHelper",
+  "Win32_Networking_WinSock",
+  "Win32_Security",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Diagnostics_Debug",
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_IO",
+  "Win32_System_Registry",
+  "Win32_System_SystemInformation",
+  "Win32_System_Threading",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+[[bin]]
+name = "claude-watchdog"
+path = "src/bin/cli.rs"
+
+[[bin]]
+name = "claude-watchdog-daemon"
+path = "src/bin/daemon.rs"
+
+[[bin]]
+name = "claude-watchdog-gui"
+path = "src/bin/gui.rs"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+
+[patch.crates-io]
+webbrowser = { path = "vendor/webbrowser" }

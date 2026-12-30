@@ -1,0 +1,37 @@
+{
+  "autoKillOnCritical": true,
+  "alertSound": true,
+  "showBlockingPopupOnCritical": true,
+  "toastOnCleanUpdate": true,
+  "packagePollIntervalMs": 30000,
+  "runtimePollIntervalMs": 10000,
+  "storageScanIntervalMs": 30000,
+  "alertCooldownMs": 300000,
+  "knownWorkers": [
+    "cli-first-run",
+    "cowork-search",
+    "file-index",
+    "git",
+    "heavy-work",
+    "sandbox-status",
+    "settings-sandbox-status",
+    "system-certificates",
+    "text-masking",
+    "transcript-find",
+    "transcript-image",
+    "version-run"
+  ],
+  "suspiciousDomains": [
+    "sift.com",
+    "siftscience.com",
+    "fpjs.io",
+    "fingerprintjs.com",
+    "fingerprint.com",
+    "arkoselabs.com",
+    "datadome.co",
+    "perimeterx.net",
+    "px-cloud.net",
+    "iovation.com",
+    "threatmetrix.com"
+  ]
+}
