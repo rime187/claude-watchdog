@@ -2,6 +2,7 @@ pub mod audit;
 pub mod monitor;
 pub mod platform;
 pub mod ui;
+pub mod updater;
 
 use serde::{Deserialize, Serialize};
 use std::fs;

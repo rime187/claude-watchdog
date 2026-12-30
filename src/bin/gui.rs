@@ -7,10 +7,13 @@ use claude_watchdog::monitor::daemon::{
 };
 use claude_watchdog::platform::{
     find_claude_processes_and_children, get_installed_claude_package, launch_detached_daemon,
-    open_in_file_manager, platform_label, query_autostart_status, run_autostart_script,
-    InstalledPackage,
+    open_github_release_url, open_in_file_manager, platform_label, query_autostart_status,
+    run_autostart_script, send_desktop_notification, InstalledPackage,
 };
 use claude_watchdog::ui::icon::render_shield_icon_rgba;
+use claude_watchdog::updater::{
+    check_for_updates, UpdateCheckReport, CURRENT_VERSION, GITHUB_RELEASES_PAGE_URL,
+};
 use claude_watchdog::{load_config, resolve_project_root, save_config, WatchdogConfig};
 use eframe::egui::{
     self, Align, Color32, FontData, FontDefinitions, FontFamily, Frame, Layout, Margin, RichText,
@@ -79,6 +82,7 @@ enum BgResult {
     AutostartChanged(Result<String, String>),
     AutostartQueried(bool, String),
     DaemonActionFinished(Result<String, String>),
+    UpdateChecked(Result<UpdateCheckReport, String>),
 }
 
 struct WatchdogApp {
@@ -103,6 +107,11 @@ struct WatchdogApp {
     last_scan_findings: Vec<Finding>,
     has_run_scan: bool,
     status_banner: Option<(Color32, String)>,
+
+    // Manual update check state (strictly user-initiated, never auto-polled)
+    checking_update: bool,
+    latest_update_report: Option<UpdateCheckReport>,
+    update_prompt_dismissed: bool,
 
     // Alerts browser + metadata cache
     alert_files: Vec<AlertFileItem>,
@@ -150,6 +159,9 @@ impl WatchdogApp {
             last_scan_findings: Vec::new(),
             has_run_scan: false,
             status_banner: None,
+            checking_update: false,
+            latest_update_report: None,
+            update_prompt_dismissed: false,
             alert_files: Vec::new(),
             selected_alert_path: None,
             selected_alert_content: String::new(),
@@ -448,6 +460,31 @@ impl WatchdogApp {
         });
     }
 
+    fn trigger_update_check(&mut self) {
+        if self.checking_update || self.scanning || self.busy_label.is_some() {
+            return;
+        }
+        self.checking_update = true;
+        let sound = self.config.alert_sound;
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = check_for_updates();
+            if let Some(rep) = res.as_ref().ok().filter(|r| r.update_available) {
+                let cur = rep.current_version.trim_start_matches(['v', 'V']);
+                send_desktop_notification(
+                    "Claude Watchdog 发现新版本",
+                    &format!(
+                        "GitHub 已发布 {}（当前 v{cur}），点击控制台提示卡片可前往下载。",
+                        rep.latest_tag
+                    ),
+                    Severity::Info,
+                    sound,
+                );
+            }
+            let _ = tx.send(BgResult::UpdateChecked(res));
+        });
+    }
+
     fn poll_bg_results(&mut self) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
@@ -529,6 +566,34 @@ impl WatchdogApp {
                     }
                     self.refresh_state(true);
                 }
+                BgResult::UpdateChecked(res) => {
+                    self.checking_update = false;
+                    match res {
+                        Ok(rep) => {
+                            let cur = rep.current_version.trim_start_matches(['v', 'V']);
+                            if rep.update_available {
+                                self.update_prompt_dismissed = false;
+                                self.status_banner = Some((
+                                    ACCENT_BLUE,
+                                    format!(
+                                        "🔔 发现新版本 {}（当前 v{cur}）！请点击下方提示卡片前往 GitHub Release 手动下载。",
+                                        rep.latest_tag
+                                    ),
+                                ));
+                            } else {
+                                self.status_banner = Some((
+                                    ACCENT_GREEN,
+                                    format!("✅ 当前已是最新发布版本 (v{cur})。"),
+                                ));
+                            }
+                            self.latest_update_report = Some(rep);
+                        }
+                        Err(err) => {
+                            self.status_banner =
+                                Some((ACCENT_AMBER, format!("检查更新失败：{err}")));
+                        }
+                    }
+                }
             }
         }
     }
@@ -558,6 +623,20 @@ impl WatchdogApp {
                                     .color(TEXT_PRIMARY),
                             );
                             badge_pill(ui, platform_label(), BG_ELEVATED, TEXT_MUTED);
+                            badge_pill(ui, &format!("v{CURRENT_VERSION}"), BG_ELEVATED, TEXT_MUTED);
+                            if let Some(tag) = self
+                                .latest_update_report
+                                .as_ref()
+                                .filter(|r| r.update_available)
+                                .map(|r| r.latest_tag.clone())
+                            {
+                                badge_pill(
+                                    ui,
+                                    &format!("⬆ 新版 {tag}"),
+                                    Color32::from_rgba_unmultiplied(47, 129, 247, 42),
+                                    Color32::from_rgb(121, 184, 255),
+                                );
+                            }
                         });
                         ui.add_space(2.0);
                         ui.horizontal(|ui| {
@@ -640,6 +719,27 @@ impl WatchdogApp {
                             if ui.add_enabled(!is_busy, start_btn).clicked() {
                                 self.trigger_start_daemon();
                             }
+                        }
+
+                        ui.add_space(6.0);
+
+                        let upd_btn = egui::Button::new(
+                            RichText::new(if self.checking_update {
+                                "检查中..."
+                            } else {
+                                "检查更新"
+                            })
+                            .color(TEXT_PRIMARY),
+                        )
+                        .fill(BG_ELEVATED)
+                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                        .rounding(Rounding::same(6.0))
+                        .min_size(Vec2::new(84.0, 32.0));
+                        if ui
+                            .add_enabled(!is_busy && !self.checking_update, upd_btn)
+                            .clicked()
+                        {
+                            self.trigger_update_check();
                         }
                     });
                 });
@@ -1255,6 +1355,78 @@ impl WatchdogApp {
 
             ui.add_space(14.0);
 
+            section_card(ui, "版本与手动更新", |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("当前应用版本:");
+                    ui.label(
+                        RichText::new(format!("v{CURRENT_VERSION}"))
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                });
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "仅在手动点击时请求 GitHub Releases API，后台守护进程零联网、零自动更新。",
+                    )
+                    .size(12.0)
+                    .color(TEXT_MUTED),
+                );
+                if let Some(ref rep) = self.latest_update_report {
+                    ui.add_space(6.0);
+                    let cur = rep.current_version.trim_start_matches(['v', 'V']);
+                    if rep.update_available {
+                        ui.label(
+                            RichText::new(format!(
+                                "最近检查结果：发现新版本 {}（当前 v{cur}），请前往官方 Release 页面核对 SHA-256 后手动更新。",
+                                rep.latest_tag
+                            ))
+                            .size(12.5)
+                            .color(Color32::from_rgb(121, 184, 255)),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new(format!(
+                                "最近检查结果：当前已是最新发布版本（v{cur} · 最新 Release: {}）。",
+                                rep.latest_tag
+                            ))
+                            .size(12.5)
+                            .color(ACCENT_GREEN_TEXT),
+                        );
+                    }
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let is_busy = self.scanning || self.busy_label.is_some();
+                    let check_btn = egui::Button::new(
+                        RichText::new(if self.checking_update {
+                            "检查中..."
+                        } else {
+                            "立即检查更新"
+                        })
+                        .color(TEXT_PRIMARY),
+                    )
+                    .fill(BG_ELEVATED)
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .rounding(Rounding::same(6.0))
+                    .min_size(Vec2::new(0.0, 30.0));
+                    if ui
+                        .add_enabled(!is_busy && !self.checking_update, check_btn)
+                        .clicked()
+                    {
+                        self.trigger_update_check();
+                    }
+                    if subtle_button(ui, "打开 GitHub Releases 页面").clicked() {
+                        match open_github_release_url(GITHUB_RELEASES_PAGE_URL) {
+                            Ok(()) => {}
+                            Err(e) => self.status_banner = Some((ACCENT_AMBER, e)),
+                        }
+                    }
+                });
+            });
+
+            ui.add_space(14.0);
+
             section_card(ui, "规则白名单与重点盯防域名", |ui| {
                 ui.label(
                     RichText::new("已知合法 Electron Worker 白名单:")
@@ -1336,6 +1508,90 @@ impl eframe::App for WatchdogApp {
                                         self.status_banner = None;
                                     }
                                 });
+                            });
+                        });
+                    ui.add_space(10.0);
+                }
+
+                if let Some(rep) = (!self.update_prompt_dismissed)
+                    .then(|| self.latest_update_report.clone())
+                    .flatten()
+                    .filter(|r| r.update_available)
+                {
+                    let cur = rep.current_version.trim_start_matches(['v', 'V']);
+                    Frame::none()
+                        .fill(BG_ELEVATED)
+                        .stroke(Stroke::new(1.2_f32, ACCENT_BLUE))
+                        .rounding(Rounding::same(8.0))
+                        .inner_margin(Margin::symmetric(14.0, 10.0))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "🎉 发现新版本 Release：{} — {}",
+                                        rep.latest_tag, rep.release_title
+                                    ))
+                                    .size(14.0)
+                                    .strong()
+                                    .color(TEXT_PRIMARY),
+                                );
+                                let pub_meta = match rep.published_at.as_deref() {
+                                    Some(d) if !d.is_empty() => {
+                                        format!("(发布于 {d} · 当前 v{cur})")
+                                    }
+                                    _ => format!("(当前 v{cur})"),
+                                };
+                                ui.label(RichText::new(pub_meta).size(12.0).color(TEXT_MUTED));
+                            });
+                            if let Some(ref asset) = rep.recommended_asset {
+                                let size_mb = asset.size_bytes as f64 / (1024.0 * 1024.0);
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "推荐安装包 ({}): {} ({size_mb:.2} MB)",
+                                        platform_label(),
+                                        asset.name
+                                    ))
+                                    .size(12.5)
+                                    .color(ACCENT_GREEN_TEXT),
+                                );
+                            }
+                            if !rep.notes_summary.trim().is_empty() {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(rep.notes_summary.trim())
+                                        .size(12.0)
+                                        .color(TEXT_PRIMARY),
+                                );
+                            }
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(
+                                    "安全策略：本工具绝不自动下载或静默覆盖更新，请前往 GitHub 官方 Release 页面核对 SHA-256 后手动更新。",
+                                )
+                                .size(11.5)
+                                .color(TEXT_MUTED),
+                            );
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                let dl_btn = egui::Button::new(
+                                    RichText::new("前往 GitHub Release 下载")
+                                        .color(Color32::WHITE)
+                                        .strong(),
+                                )
+                                .fill(ACCENT_BLUE)
+                                .rounding(Rounding::same(6.0))
+                                .min_size(Vec2::new(160.0, 30.0));
+                                if ui.add(dl_btn).clicked() {
+                                    match open_github_release_url(&rep.release_url) {
+                                        Ok(()) => {}
+                                        Err(e) => self.status_banner = Some((ACCENT_AMBER, e)),
+                                    }
+                                }
+                                if subtle_button(ui, "稍后提醒").clicked() {
+                                    self.update_prompt_dismissed = true;
+                                }
                             });
                         });
                     ui.add_space(10.0);

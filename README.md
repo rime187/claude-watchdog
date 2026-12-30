@@ -25,8 +25,9 @@
 ## 核心特性
 
 - **极低开销常驻守护**：纯原生 Rust 编写，后台静默守护进程常驻私有内存仅 **约 4 MB**，无 Electron / Node.js 运行时负担，配备原生深色安全控制台 GUI 与全功能 CLI。
-- **零遥测、零网络劫持**：100% 本地运行，不上传任何数据，不安装任何 TLS 根证书或 MITM 代理，亦不主动发起外网反向 DNS `PTR` 查询。
+- **零遥测、零网络劫持**：后台常驻守护进程 100% 离线运行，不上传任何数据，不安装任何 TLS 根证书或 MITM 代理，亦不主动发起外网反向 DNS `PTR` 查询。
 - **本机自适应干净基线**：首次扫描或启动守护进程时，自动基于你本机当前安装的 Claude Desktop 生成本地基线 `baseline.json`（已纳入 `.gitignore`，发行包绝不预置构建机基线或泄露个人路径）。
+- **手动检查更新与新版 Release 提示（严禁后台静默联网与自动覆盖更新）**：后台 `claude-watchdog-daemon` 零外网 HTTP 请求；仅当你主动点击 GUI **“检查更新”** 或运行 CLI `claude-watchdog check-update` 时才只读查询 GitHub Releases，发现新版即推送系统桌面通知并提供一键打开官方 Release 页面的提示卡片，方便核对 `.sha256` 后手动升级。
 
 ### 5 层本地纵深防线
 1. **安装包更新与完整性静默审计**：监听 Windows（MSIX 注册表与 `%LOCALAPPDATA%\AnthropicClaude` Squirrel `.exe` 安装版）、macOS（`Claude.app`）与 Linux（系统目录 / 用户目录 / Flatpak）安装目录变更及核心包 SHA-256 校验，新版落地或同版本文件被篡改即自动流式解包审计（含 `app.asar.unpacked`）。
@@ -103,7 +104,7 @@ flowchart LR
 
 > [!NOTE]
 > **客观能力边界说明**：
-> - **零网络侵入**：本工具不安装 HTTPS 根证书 / MITM 代理，也不发起外网反向 DNS `PTR` 请求，因此无法透视加密 TLS 1.3 流量内部的明文 URL 路径。
+> - **零网络侵入与手动更新边界**：常驻守护进程（`claude-watchdog-daemon`）零外网 HTTP 请求、无后台自动更新轮询，不安装 HTTPS 根证书 / MITM 代理，也不发起外网反向 DNS `PTR` 请求（因此无法透视加密 TLS 1.3 流量内部的明文 URL 路径）；仅在用户手动触发“检查更新”时只读请求 GitHub Releases API，绝不自动下载或静默覆盖本地程序。
 > - **跨平台外联域名归因边界**：支持三端 IPv4 与 IPv6 TCP 连接巡检。Windows 结合系统 DNS 缓存（含多跳 CNAME 链解析）与 `hosts` 归因；macOS 与 Linux 在不注入网络驱动的前提下通过本地 `/etc/hosts` 归因。凡仅由系统全局 DNS 缓存推断的共享 CDN IP 命中统一降级为 `WARNING`（仅告警不强杀），防御核心聚焦于静态包差异、原生符号增量、本地落盘/存储/日志痕迹与侦察子进程拦截。
 
 ---
@@ -121,6 +122,7 @@ claude-watchdog/
 ├── LICENSE                            # MIT 开源协议
 ├── src/
 │   ├── lib.rs                         # Crate 入口与安全配置/状态目录解析
+│   ├── updater.rs                     # 手动 GitHub Release 版本检查器（无自动更新）
 │   ├── audit/                         # 静态审计引擎（流式 ASAR 解析 + 规则与基线）
 │   ├── monitor/                       # 运行时监控、告警分发与守护进程生命周期
 │   ├── platform/                      # Windows / macOS / Linux 原生适配层
@@ -187,6 +189,7 @@ claude-watchdog daemon                          # 前台启动监控守护进程
 claude-watchdog baseline                        # 人工复核新版安全后，将当前已安装版本重新记录为干净基线
 claude-watchdog status                          # 查看后台守护进程状态、当前基线与最近警报报告
 claude-watchdog stop                            # 优雅停止正在运行的后台守护进程
+claude-watchdog check-update [--no-alert]       # 手动检查 GitHub 最新 Release 版本（仅提示，不自动覆盖更新；--no-alert 不发桌面通知）
 claude-watchdog test-alert                      # 发送无害的连通性测试警报（强制关闭强杀，不会终止任何进程）
 claude-watchdog generate-icon [out_path] [size] # 生成应用盾牌图标（默认 .ico，指定 .png 时可传像素尺寸）
 claude-watchdog --help                          # 查看命令行帮助说明

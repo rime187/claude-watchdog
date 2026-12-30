@@ -155,3 +155,54 @@ pub fn parse_version_tuple(v: &str) -> Vec<u64> {
         .map(|p| p.parse::<u64>().unwrap_or(0))
         .collect()
 }
+
+pub fn open_github_release_url(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://github.com/rime187/claude-watchdog/")
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '`'))
+    {
+        return Err("拒绝打开非官方 GitHub Release 链接".to_string());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("explorer.exe")
+            .arg(trimmed)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("无法打开默认浏览器: {e}"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut child = std::process::Command::new("/usr/bin/open")
+            .args(["--", trimmed])
+            .spawn()
+            .map_err(|e| format!("无法打开默认浏览器: {e}"))?;
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut child = std::process::Command::new("xdg-open")
+            .args(["--", trimmed])
+            .spawn()
+            .map_err(|e| format!("无法打开默认浏览器: {e}"))?;
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        Err(format!(
+            "当前系统不支持自动打开浏览器，请手动访问: {trimmed}"
+        ))
+    }
+}

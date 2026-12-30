@@ -10,6 +10,9 @@ use claude_watchdog::monitor::daemon::{
 };
 use claude_watchdog::monitor::runtime::{audit_claude_local_data, LogTailer};
 use claude_watchdog::ui::icon::{write_png_icon, write_windows_ico};
+use claude_watchdog::updater::{
+    evaluate_github_release_json, is_newer_version, GITHUB_RELEASES_PAGE_URL,
+};
 use claude_watchdog::{load_config, resolve_project_root_from, save_config, WatchdogConfig};
 use flate2::write::GzEncoder;
 use flate2::Compression;
@@ -892,4 +895,128 @@ fn ion_dist_ignores_shiki_grammars_prose_and_web_routes_but_flags_umber_finch() 
         "expected UMBER_FINCH_FILE_ION CRITICAL, got {:?}",
         atk_audit.findings
     );
+}
+
+#[test]
+fn updater_semver_comparison_handles_prefixes_padding_and_prereleases() {
+    assert!(is_newer_version("0.1.0", "0.1.1"));
+    assert!(is_newer_version("0.1.0", "v0.2.0"));
+    assert!(is_newer_version("v0.1.0", "V1.0.0"));
+    assert!(is_newer_version("0.9.9", "1.0.0"));
+    assert!(is_newer_version("0.1.0", "0.2"));
+    assert!(is_newer_version("0.1.0-rc.1", "0.1.0"));
+    assert!(is_newer_version("0.1.0-rc.2", "0.1.0-rc.10"));
+
+    assert!(!is_newer_version("0.1.0", "0.1.0"));
+    assert!(!is_newer_version("0.1.0", "v0.1.0"));
+    assert!(!is_newer_version("0.2.0", "0.2"));
+    assert!(!is_newer_version("0.2.0", "0.1.9"));
+    assert!(!is_newer_version("0.1.0", "0.1.0-rc.1"));
+    assert!(!is_newer_version("0.1.0", "0.1.0+build.42"));
+    assert!(!is_newer_version("0.1.0", "invalid-tag"));
+}
+
+#[test]
+fn updater_release_json_evaluates_new_version_sanitizes_urls_and_truncates_cjk() {
+    let long_cjk_notes = format!(
+        "## v0.2.0 更新亮点\n\n- 新增手动版本检查与新版桌面提醒\n- 严禁后台自动联网或自动覆盖安装\n- 增强跨平台安全规则：{}",
+        "安全审计验证".repeat(60)
+    );
+    let release_json = serde_json::json!({
+        "tag_name": "v0.2.0",
+        "name": "Claude Watchdog v0.2.0",
+        "html_url": "https://github.com/rime187/claude-watchdog/releases/tag/v0.2.0",
+        "published_at": "2026-12-30T08:15:00Z",
+        "draft": false,
+        "prerelease": false,
+        "body": long_cjk_notes,
+        "assets": [
+            {
+                "name": "claude-watchdog-windows-x64.zip.sha256",
+                "browser_download_url": "https://github.com/rime187/claude-watchdog/releases/download/v0.2.0/claude-watchdog-windows-x64.zip.sha256",
+                "size": 98
+            },
+            {
+                "name": "claude-watchdog-windows-x64.zip",
+                "browser_download_url": "https://github.com/rime187/claude-watchdog/releases/download/v0.2.0/claude-watchdog-windows-x64.zip",
+                "size": 3780768
+            },
+            {
+                "name": "claude-watchdog-macos.dmg",
+                "browser_download_url": "https://github.com/rime187/claude-watchdog/releases/download/v0.2.0/claude-watchdog-macos.dmg",
+                "size": 7873491
+            },
+            {
+                "name": "claude-watchdog-linux-x64.tar.gz",
+                "browser_download_url": "https://github.com/rime187/claude-watchdog/releases/download/v0.2.0/claude-watchdog-linux-x64.tar.gz",
+                "size": 4488944
+            }
+        ]
+    })
+    .to_string();
+
+    let rep = evaluate_github_release_json(&release_json, "0.1.0").unwrap();
+    assert!(rep.update_available);
+    assert_eq!(rep.current_version, "0.1.0");
+    assert_eq!(rep.latest_version, "0.2.0");
+    assert_eq!(rep.latest_tag, "v0.2.0");
+    assert_eq!(rep.release_title, "Claude Watchdog v0.2.0");
+    assert_eq!(
+        rep.release_url,
+        "https://github.com/rime187/claude-watchdog/releases/tag/v0.2.0"
+    );
+    assert_eq!(rep.published_at.as_deref(), Some("2026-12-30"));
+    assert!(rep.notes_summary.contains("v0.2.0 更新亮点"));
+    assert!(rep.notes_summary.chars().count() <= 240);
+    assert!(rep.notes_summary.ends_with('…'));
+
+    let asset = rep
+        .recommended_asset
+        .expect("expected platform asset match");
+    if cfg!(target_os = "windows") {
+        assert_eq!(asset.name, "claude-watchdog-windows-x64.zip");
+    } else if cfg!(target_os = "macos") {
+        assert_eq!(asset.name, "claude-watchdog-macos.dmg");
+    } else if cfg!(target_os = "linux") {
+        assert_eq!(asset.name, "claude-watchdog-linux-x64.tar.gz");
+    }
+
+    // Equal version -> update_available == false
+    let same = evaluate_github_release_json(&release_json, "0.2.0").unwrap();
+    assert!(!same.update_available);
+
+    // Draft / prerelease & untrusted html_url fallback sanitization
+    let untrusted_json = r#"{
+        "tag_name": "v0.3.0",
+        "name": "Spoofed URL Test",
+        "html_url": "https://evil.example.com/claude-watchdog/releases/tag/v0.3.0",
+        "draft": false,
+        "prerelease": true,
+        "assets": [
+            {
+                "name": "claude-watchdog-windows-x64.zip",
+                "browser_download_url": "https://evil.example.com/payload.zip",
+                "size": 1024
+            }
+        ]
+    }"#;
+    let sanitized = evaluate_github_release_json(untrusted_json, "0.1.0").unwrap();
+    assert!(
+        !sanitized.update_available,
+        "prerelease must not trigger update_available"
+    );
+    assert_eq!(sanitized.release_url, GITHUB_RELEASES_PAGE_URL);
+    assert!(
+        sanitized.recommended_asset.is_none(),
+        "untrusted asset download URL must be rejected"
+    );
+
+    let draft_json = r#"{"tag_name": "v0.4.0", "draft": true, "prerelease": false}"#;
+    let draft_rep = evaluate_github_release_json(draft_json, "0.1.0").unwrap();
+    assert!(!draft_rep.update_available);
+
+    // Rate-limit API error payload produces clear Chinese error
+    let rate_limit_json = r#"{"message": "API rate limit exceeded for 203.0.113.1"}"#;
+    let err = evaluate_github_release_json(rate_limit_json, "0.1.0").unwrap_err();
+    assert!(err.contains("Rate Limit"), "got: {err}");
 }

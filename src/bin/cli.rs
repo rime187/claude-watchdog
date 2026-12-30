@@ -3,8 +3,11 @@ use claude_watchdog::monitor::alerter::dispatch_alert;
 use claude_watchdog::monitor::daemon::{
     get_daemon_status, load_baseline, run_one_shot_scan, save_baseline, start_daemon, stop_daemon,
 };
-use claude_watchdog::platform::{get_installed_claude_package, platform_label};
+use claude_watchdog::platform::{
+    get_installed_claude_package, platform_label, send_desktop_notification,
+};
 use claude_watchdog::ui::icon::{write_png_icon, write_windows_ico};
+use claude_watchdog::updater::{check_for_updates, CURRENT_VERSION, GITHUB_RELEASES_PAGE_URL};
 use claude_watchdog::{load_config, resolve_project_root};
 use std::fs;
 use std::process::ExitCode;
@@ -30,6 +33,7 @@ fn print_usage() {
   claude-watchdog status                          查看后台守护进程状态、当前基线与最近警报\n\
   claude-watchdog stop                            优雅停止正在运行的后台守护进程\n\
   claude-watchdog test-alert                      发送一条无害的测试警报通知与提示音（不会终止任何进程）\n\
+  claude-watchdog check-update [--no-alert]       手动检查 GitHub 最新 Release 版本（仅提示，不自动覆盖更新）\n\
   claude-watchdog generate-icon [path] [size]     生成矢量盾牌应用图标（.ico 或指定像素尺寸的 .png）",
         platform_label(),
         daemon_binary_name()
@@ -242,6 +246,77 @@ fn main() -> ExitCode {
             );
             println!("已发送测试警报，请检查 {os} 桌面通知与提示音。");
             ExitCode::SUCCESS
+        }
+        "check-update" => {
+            let mut no_alert = false;
+            for arg in args.iter().skip(1) {
+                match arg.as_str() {
+                    "--no-alert" => no_alert = true,
+                    other => {
+                        eprintln!("未知选项: {other}");
+                        print_usage();
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            println!("正在检查 GitHub 最新 Release 版本 (当前版本: v{CURRENT_VERSION})...");
+            match check_for_updates() {
+                Ok(report) => {
+                    let cur_ver = report.current_version.trim_start_matches(['v', 'V']);
+                    if report.update_available {
+                        println!(
+                            "🔔 发现新版本发布: {} (当前版本: v{cur_ver})",
+                            report.latest_tag
+                        );
+                        let pub_date = report.published_at.as_deref().unwrap_or("未知日期");
+                        println!("  版本标题: {} (发布于 {pub_date})", report.release_title);
+                        if let Some(ref asset) = report.recommended_asset {
+                            let size_mb = asset.size_bytes as f64 / (1024.0 * 1024.0);
+                            println!(
+                                "  推荐安装包 ({}): {} ({size_mb:.2} MB)",
+                                platform_label(),
+                                asset.name
+                            );
+                        }
+                        if !report.notes_summary.trim().is_empty() {
+                            println!(
+                                "  更新摘要:\n    {}",
+                                report.notes_summary.trim().replace('\n', "\n    ")
+                            );
+                        }
+                        println!(
+                            "  前往下载 (请核对 SHA-256 后手动更新，本工具不执行自动覆盖更新): {}",
+                            report.release_url
+                        );
+                        if !no_alert {
+                            let cfg = load_config(&project_root);
+                            send_desktop_notification(
+                                "Claude Watchdog 发现新版本",
+                                &format!(
+                                    "GitHub 已发布 {}（当前 v{cur_ver}），请前往 Release 页面手动下载更新。",
+                                    report.latest_tag
+                                ),
+                                Severity::Info,
+                                cfg.alert_sound,
+                            );
+                        }
+                        ExitCode::SUCCESS
+                    } else {
+                        println!(
+                            "✅ 当前已是最新发布版本 (v{cur_ver} · 最新 Release: {})",
+                            report.latest_tag
+                        );
+                        println!("  Release 页面: {}", report.release_url);
+                        ExitCode::SUCCESS
+                    }
+                }
+                Err(e) => {
+                    eprintln!(
+                        "检查更新失败: {e}\n可手动访问官方 Releases 页面: {GITHUB_RELEASES_PAGE_URL}"
+                    );
+                    ExitCode::FAILURE
+                }
+            }
         }
         "generate-icon" => {
             let out = args
