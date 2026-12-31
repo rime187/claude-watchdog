@@ -8,6 +8,7 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
@@ -1294,7 +1295,92 @@ fn is_conversational_prose_hit(text: &str, match_start: usize, match_end: usize)
     matches!(prev, Some(' ')) && matches!(next, Some(' ' | ',' | ';' | '?'))
 }
 
+const GLISTENING_SUMMIT_STALE_AGE_MS: u64 = 24 * 60 * 60 * 1000;
+const MIN_VALID_NOW_EPOCH_MS: u64 = 1_700_000_000_000; // 2023-11-14T22:13:20Z
+const MIN_PLAUSIBLE_EPOCH_MS: u64 = 1_500_000_000_000; // 2017-07-14T02:40:00Z
+const MAX_PLAUSIBLE_EPOCH_MS: u64 = 4_102_444_800_000; // 2100-01-01T00:00:00Z
+
+fn current_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Extract the epoch-ms schedule timestamp belonging to a `cai_glistening_summit.(next|last)`
+/// LocalStorage entry (e.g. `<account-uuid> 1798397733449.246` or JSON `"next":1799999999`).
+fn extract_glistening_summit_timestamp_ms(text: &str, match_end: usize) -> Option<u64> {
+    let mut window_end = (match_end + 96).min(text.len());
+    while window_end > match_end && !text.is_char_boundary(window_end) {
+        window_end -= 1;
+    }
+    let mut after = &text[match_end..window_end];
+
+    // Stop before crossing into another LevelDB origin/key record or line boundary.
+    let lower = after.to_ascii_lowercase();
+    let mut cutoff = after.len();
+    for marker in [
+        "_https://",
+        "_http://",
+        "https://",
+        "http://",
+        "cai_glistening_summit",
+        "\n",
+    ] {
+        if let Some(pos) = lower.find(marker) {
+            cutoff = cutoff.min(pos);
+        }
+    }
+    after = &after[..cutoff];
+
+    let bytes = after.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            let len = i - start;
+            let left_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+            let right_ok = i == bytes.len() || !bytes[i].is_ascii_alphanumeric();
+            if left_ok && right_ok && (len == 13 || len == 10) {
+                if let Ok(val) = after[start..i].parse::<u64>() {
+                    let ms = if len == 10 {
+                        val.saturating_mul(1000)
+                    } else {
+                        val
+                    };
+                    if (MIN_PLAUSIBLE_EPOCH_MS..=MAX_PLAUSIBLE_EPOCH_MS).contains(&ms) {
+                        return Some(ms);
+                    }
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+/// Returns true only when `cai_glistening_summit.(next|last)` clearly carries an expired historical
+/// timestamp (>24h old), such as an uncleaned remnant from pre-fix Claude Desktop builds surfaced
+/// later by Chromium LevelDB compaction. Fails closed if unparseable or system clock is invalid.
+fn is_stale_glistening_summit_entry(text: &str, match_end: usize, now_epoch_ms: u64) -> bool {
+    if now_epoch_ms < MIN_VALID_NOW_EPOCH_MS {
+        return false;
+    }
+    let Some(ts_ms) = extract_glistening_summit_timestamp_ms(text, match_end) else {
+        return false;
+    };
+    ts_ms.saturating_add(GLISTENING_SUMMIT_STALE_AGE_MS) < now_epoch_ms
+}
+
 pub fn audit_storage_buffer(bytes: &[u8], file_path: &Path) -> Vec<Finding> {
+    audit_storage_buffer_at(bytes, file_path, current_epoch_ms())
+}
+
+pub fn audit_storage_buffer_at(bytes: &[u8], file_path: &Path, now_epoch_ms: u64) -> Vec<Finding> {
     let mut findings = Vec::new();
     let ascii_text: String = bytes
         .iter()
@@ -1334,26 +1420,40 @@ pub fn audit_storage_buffer(bytes: &[u8], file_path: &Path) -> Vec<Finding> {
         ]
     });
 
+    let projections: [&str; 2] = [ascii_text.as_str(), utf16_text.as_str()];
+
     for (id, label, re) in rules {
-        let hit = re
-            .find(&ascii_text)
-            .map(|m| (&ascii_text, m.start(), m.end()))
-            .or_else(|| {
-                if utf16_text.is_empty() {
-                    None
-                } else {
-                    re.find(&utf16_text)
-                        .map(|m| (&utf16_text, m.start(), m.end()))
+        let mut best_hit: Option<(Severity, &str, usize, usize)> = None;
+        for proj in projections {
+            if proj.is_empty() {
+                continue;
+            }
+            for m in re.find_iter(proj) {
+                if *id == "STORAGE_GLISTENING_SUMMIT"
+                    && is_stale_glistening_summit_entry(proj, m.end(), now_epoch_ms)
+                {
+                    continue;
                 }
-            });
-        if let Some((proj, m_start, m_end)) = hit {
-            let severity = if *id != "STORAGE_GLISTENING_SUMMIT"
-                && is_conversational_prose_hit(proj, m_start, m_end)
-            {
-                Severity::Warning
-            } else {
-                Severity::Critical
-            };
+                let severity = if *id != "STORAGE_GLISTENING_SUMMIT"
+                    && is_conversational_prose_hit(proj, m.start(), m.end())
+                {
+                    Severity::Warning
+                } else {
+                    Severity::Critical
+                };
+                if severity == Severity::Critical {
+                    best_hit = Some((severity, proj, m.start(), m.end()));
+                    break;
+                }
+                if best_hit.is_none() {
+                    best_hit = Some((severity, proj, m.start(), m.end()));
+                }
+            }
+            if matches!(best_hit, Some((Severity::Critical, ..))) {
+                break;
+            }
+        }
+        if let Some((severity, proj, m_start, m_end)) = best_hit {
             let snippet = extract_snippet(proj, m_start, m_end, 30, 80);
             findings.push(Finding {
                 severity,

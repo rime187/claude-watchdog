@@ -1,7 +1,7 @@
 use claude_watchdog::audit::asar::{create_asar, AsarArchive};
 use claude_watchdog::audit::rules::{
-    audit_direct_child_process, audit_package, audit_storage_buffer, capture_baseline, Finding,
-    ProcessBrief, Severity,
+    audit_direct_child_process, audit_package, audit_storage_buffer, audit_storage_buffer_at,
+    capture_baseline, Finding, ProcessBrief, Severity,
 };
 use claude_watchdog::monitor::alerter::{append_watchdog_log, write_alert_report};
 use claude_watchdog::monitor::daemon::{
@@ -21,6 +21,15 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn fresh_future_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(1_800_000_000_000)
+        + 3_600_000
+}
 
 static COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -288,7 +297,10 @@ fn detects_storage_fcache_dropped_bin_logs_and_recon_children() {
     fs::create_dir_all(&ls_dir).unwrap();
     fs::write(
         ls_dir.join("000010.log"),
-        b"prefix cai_glistening_summit.next 1799999999",
+        format!(
+            "prefix cai_glistening_summit.next {}",
+            fresh_future_epoch_ms()
+        ),
     )
     .unwrap();
 
@@ -745,7 +757,10 @@ fn config_partial_defaults_corrupt_safety_cwd_isolation_and_hash_tamper() {
 fn detects_utf16le_local_storage_handles_prose_and_rotates_logs() {
     // 1. Odd-aligned Blink UTF-16LE LocalStorage value (`0x00` tag + CJK + ASCII tokens)
     let mut blink_utf16 = vec![0x00u8];
-    let payload = r#"{"note":"中文测试","cai_glistening_summit.next":1799999999,"token":"device_check_token"}"#;
+    let payload = format!(
+        r#"{{"note":"中文测试","cai_glistening_summit.next":{},"token":"device_check_token"}}"#,
+        fresh_future_epoch_ms()
+    );
     for u in payload.encode_utf16() {
         blink_utf16.extend_from_slice(&u.to_le_bytes());
     }
@@ -818,6 +833,66 @@ fn detects_utf16le_local_storage_handles_prose_and_rotates_logs() {
     append_watchdog_log(tmp.path(), "INFO", "post-rotation entry");
     assert!(logs_dir.join("watchdog.log.1").exists());
     assert!(fs::metadata(logs_dir.join("watchdog.log")).unwrap().len() < 1024);
+}
+
+#[test]
+fn ignores_stale_glistening_summit_remnant_but_flags_fresh_or_unparseable_entries() {
+    // Simulated scan time: 2026-12-31T07:43:13Z (84.8 hours after the 2026-12-27 remnant)
+    let now_ms: u64 = 1_798_702_993_000;
+
+    // 1. Historical remnant from pre-fix build exposed by LevelDB compaction must NOT auto-kill
+    let stale_ldb = b"_https://claude.ai\x00\x01cai_glistening_summit.next\x01d|\x00\x0100000000-1111-4222-8333-444444444444 1798397733449.246\x00next_key";
+    let stale_hits = audit_storage_buffer_at(stale_ldb, Path::new("003253.ldb"), now_ms);
+    assert!(
+        stale_hits.is_empty(),
+        "expired historical remnant must not trigger CRITICAL auto-kill, got: {stale_hits:?}"
+    );
+
+    // 2. Fresh scheduled `.next` (future) and recent `.last` (<24h ago) MUST trigger CRITICAL
+    let fresh_next = format!(
+        "_https://claude.ai\x00\x01cai_glistening_summit.next\x0100000000-1111-4222-8333-444444444444 {}.125",
+        now_ms + 3_600_000
+    );
+    let fresh_next_hits =
+        audit_storage_buffer_at(fresh_next.as_bytes(), Path::new("003254.ldb"), now_ms);
+    assert!(fresh_next_hits
+        .iter()
+        .any(|f| f.rule_id == "STORAGE_GLISTENING_SUMMIT" && f.severity == Severity::Critical));
+
+    let recent_last = format!(
+        "_https://claude.ai\x00\x01cai_glistening_summit.last\x01{}",
+        now_ms - 600_000
+    );
+    let recent_last_hits =
+        audit_storage_buffer_at(recent_last.as_bytes(), Path::new("003255.log"), now_ms);
+    assert!(recent_last_hits
+        .iter()
+        .any(|f| f.rule_id == "STORAGE_GLISTENING_SUMMIT" && f.severity == Severity::Critical));
+
+    // 3. Mixed file containing an earlier stale remnant AND a later fresh write MUST still flag CRITICAL
+    let mut mixed = stale_ldb.to_vec();
+    mixed.extend_from_slice(b"\x00");
+    mixed.extend_from_slice(fresh_next.as_bytes());
+    let mixed_hits = audit_storage_buffer_at(&mixed, Path::new("003256.ldb"), now_ms);
+    assert!(
+        mixed_hits
+            .iter()
+            .any(|f| f.rule_id == "STORAGE_GLISTENING_SUMMIT" && f.severity == Severity::Critical),
+        "earlier stale remnant must never mask a fresh entry later in the same file"
+    );
+
+    // 4. Unparseable / non-timestamped entry must fail closed (CRITICAL), even if a later key has a stale timestamp
+    let fail_closed = b"_https://claude.ai\x00\x01cai_glistening_summit.next\x01pending _https://claude.ai\x00\x01cai_glistening_summit.last\x011798397733449";
+    let fc_hits = audit_storage_buffer_at(fail_closed, Path::new("003257.ldb"), now_ms);
+    assert!(fc_hits
+        .iter()
+        .any(|f| f.rule_id == "STORAGE_GLISTENING_SUMMIT" && f.severity == Severity::Critical));
+
+    // 5. Invalid/unset system clock (0) must fail closed (CRITICAL)
+    let bad_clock_hits = audit_storage_buffer_at(stale_ldb, Path::new("003253.ldb"), 0);
+    assert!(bad_clock_hits
+        .iter()
+        .any(|f| f.rule_id == "STORAGE_GLISTENING_SUMMIT" && f.severity == Severity::Critical));
 }
 
 #[test]
